@@ -1,6 +1,6 @@
 # Homelab: Self-Hosted Media Server on a Repurposed Laptop
 
-I turned an old Acer Aspire 3 laptop into a hardened Linux home server. It runs **Jellyfin** in Docker with **Intel Quick Sync hardware transcoding**, is reachable securely from anywhere through **Tailscale** (no open router ports), and has **automated, off-site, restore-tested backups**.
+I turned an old Acer Aspire 3 laptop into a hardened Linux home server. It runs **Jellyfin** in Docker with **Intel Quick Sync hardware transcoding**, is reachable securely from anywhere through **Tailscale** (no open router ports), is **monitored with phone alerts**, and has **automated, off-site, restore-tested backups**.
 
 I built this to get hands-on experience with Linux administration, containers, networking and security, and to have real evidence to talk about for IT, systems and cloud roles. Everything below is something I set up, broke, fixed and verified myself.
 
@@ -14,9 +14,10 @@ I built this to get hands-on experience with Linux administration, containers, n
 5. [Stage 2 – Docker and Jellyfin with hardware transcoding](#5-stage-2--docker-and-jellyfin-with-hardware-transcoding)
 6. [Stage 3 – Secure remote access with Tailscale](#6-stage-3--secure-remote-access-with-tailscale)
 7. [Stage 4 – Automated, off-site, tested backups](#7-stage-4--automated-off-site-tested-backups)
-8. [Troubleshooting log](#8-troubleshooting-log)
-9. [What I learned](#9-what-i-learned)
-10. [Next steps](#10-next-steps)
+8. [Stage 5 – Monitoring and alerts](#8-stage-5--monitoring-and-alerts)
+9. [Troubleshooting log](#9-troubleshooting-log)
+10. [What I learned](#10-what-i-learned)
+11. [Next steps](#11-next-steps)
 
 ---
 
@@ -33,6 +34,7 @@ I built this to get hands-on experience with Linux administration, containers, n
 | Remote access | Tailscale (WireGuard-based mesh VPN) | Watch from anywhere with **zero ports forwarded** on the router |
 | Name resolution | Avahi (mDNS) + DHCP reservation | Reach the server as `homelab.local` at a stable address |
 | Backups | Bash script + systemd timer + rclone to Dropbox | Nightly, versioned, off-site, and **restore-tested** |
+| Monitoring | Uptime Kuma + ntfy push notifications | Know within minutes if a service or the network goes down |
 
 ---
 
@@ -45,6 +47,7 @@ flowchart LR
     subgraph Internet
         Phone4G["iPhone (mobile data)<br/>Swiftfin + Tailscale"]
         Dropbox[("Dropbox<br/>off-site backups")]
+        Ntfy["ntfy.sh<br/>push alerts"]
     end
 
     subgraph Home["Home network 192.168.0.0/24"]
@@ -55,6 +58,7 @@ flowchart LR
             SSH["OpenSSH :22<br/>key-only"]
             JF["Jellyfin container :8096<br/>/dev/dri → Quick Sync"]
             Media[("/srv/media<br/>read-only to Jellyfin")]
+            Kuma["Uptime Kuma container :3001"]
             Backup["backup-jellyfin.sh<br/>systemd timer 04:00"]
             TS["tailscale0"]
         end
@@ -65,6 +69,9 @@ flowchart LR
     UFW --> JF
     JF --> Media
     Phone4G -- "WireGuard tunnel" --> TS --> UFW
+    UFW --> Kuma
+    Kuma -- "health checks" --> JF
+    Kuma -- "alerts" --> Ntfy --> Phone4G
     Backup -- "rclone sync" --> Dropbox
 ```
 
@@ -74,8 +81,9 @@ flowchart LR
 |---|---|---|
 | 22/tcp | `192.168.0.0/24` (home LAN) | SSH |
 | 8096/tcp | `192.168.0.0/24` (home LAN) | Jellyfin |
+| 3001/tcp | `192.168.0.0/24` (home LAN) | Uptime Kuma |
 | 5353/udp | `192.168.0.0/24` (home LAN) | mDNS (`homelab.local`) |
-| 22/tcp, 8096/tcp | `tailscale0` interface | SSH and Jellyfin over Tailscale |
+| 22/tcp, 8096/tcp, 3001/tcp | `tailscale0` interface | SSH, Jellyfin and Uptime Kuma over Tailscale |
 | everything else | — | **denied** |
 
 ---
@@ -189,7 +197,7 @@ sudo ufw allow in on tailscale0 to any port 22 proto tcp
 
 ## 7. Stage 4 – Automated, off-site, tested backups
 
-**What gets backed up:** the Jellyfin config folder (users, libraries, settings, watch history). The cache is excluded because it rebuilds itself. The media files themselves are stored separately.
+**What gets backed up:** the config and data folders for every service (Jellyfin users, libraries, settings and watch history; Uptime Kuma monitors and alert settings). Jellyfin's cache is excluded because it rebuilds itself. The media files themselves are stored separately.
 
 **`/usr/local/bin/backup-jellyfin.sh`**
 ```bash
@@ -197,32 +205,34 @@ sudo ufw allow in on tailscale0 to any port 22 proto tcp
 set -euo pipefail
 
 SRC=/home/<user>/homelab
-DEST=/srv/backups/jellyfin
-COMPOSE="$SRC/jellyfin/docker-compose.yml"
+DEST=/srv/backups/homelab
 RCLONE_CONF=/home/<user>/.config/rclone/rclone.conf
 STAMP=$(date +%F_%H%M)
 KEEP=7
+SERVICES="jellyfin uptime-kuma"
 
 mkdir -p "$DEST"
 
-# 1. Stop Jellyfin for a consistent copy (always restart it, even on failure)
-docker compose -f "$COMPOSE" stop jellyfin
-trap 'docker compose -f "$COMPOSE" start jellyfin' EXIT
+start_all() { for s in $SERVICES; do docker compose -f "$SRC/$s/docker-compose.yml" start; done; }
 
-# 2. Create the archive (cache skipped, it rebuilds itself)
-tar --exclude='jellyfin/cache' -czf "$DEST/jellyfin-$STAMP.tar.gz" -C "$SRC" jellyfin
+# 1. Stop services for a consistent copy (always restart, even on failure)
+for s in $SERVICES; do docker compose -f "$SRC/$s/docker-compose.yml" stop; done
+trap start_all EXIT
 
-# 3. Start Jellyfin again straight away
-docker compose -f "$COMPOSE" start jellyfin
+# 2. Archive both services (Jellyfin cache skipped, it rebuilds itself)
+tar --exclude='jellyfin/cache' -czf "$DEST/homelab-$STAMP.tar.gz" -C "$SRC" $SERVICES
+
+# 3. Start everything again straight away
+start_all
 trap - EXIT
 
 # 4. Keep only the newest 7 local backups
-ls -1t "$DEST"/jellyfin-*.tar.gz | tail -n +$((KEEP + 1)) | xargs -r rm --
+ls -1t "$DEST"/homelab-*.tar.gz | tail -n +$((KEEP + 1)) | xargs -r rm --
 
 # 5. Mirror to Dropbox (off-site copy)
-rclone --config "$RCLONE_CONF" sync "$DEST" dropbox:homelab-backups/jellyfin --max-delete 3
+rclone --config "$RCLONE_CONF" sync "$DEST" dropbox:homelab-backups/homelab --max-delete 3
 
-echo "Backup complete: $DEST/jellyfin-$STAMP.tar.gz (uploaded to Dropbox)"
+echo "Backup complete: $DEST/homelab-$STAMP.tar.gz (uploaded to Dropbox)"
 ```
 
 **Scheduling** – a systemd timer runs the script at 04:00 every night. `Persistent=true` catches up on a missed run if the server was off.
@@ -238,9 +248,10 @@ WantedBy=timers.target
 ```
 
 **Design decisions**
-- **Consistency:** Jellyfin is stopped during the copy so its database isn't captured mid-write. Measured downtime is **about 4 seconds**.
-- **Fail-safe:** the `trap` guarantees Jellyfin restarts even if the backup fails.
+- **Consistency:** services are stopped during the copy so their databases aren't captured mid-write. Measured downtime is **a few seconds**.
+- **Fail-safe:** the `trap` guarantees every service restarts even if the backup fails.
 - **Retention:** the 7 newest copies are kept locally, and `rclone sync` mirrors the same retention to Dropbox.
+- **Extensible:** adding a new service to the backup is one word in `SERVICES`.
 - **Safety limit:** `--max-delete 3` stops a bug from wiping every off-site copy in one run.
 
 **Restore test (13 Dec 2026)**
@@ -250,11 +261,43 @@ A backup that has never been restored is only a hope. I ran a disaster drill:
 2. Extracted the newest archive and started the container.
 3. Confirmed I could **log in with the same account**, all **libraries and posters** were present, and my **watch progress** was intact.
 
+*(The drill was run on the Jellyfin-only version of the script. The combined archive uses the same method, and I've verified that both service folders are inside it.)*
+
 ✅ **Result: full recovery from backup.**
 
 ---
 
-## 8. Troubleshooting log
+## 8. Stage 5 – Monitoring and alerts
+
+I deployed **Uptime Kuma** in Docker (same pattern as Jellyfin: Compose, host networking, UFW rules for the LAN and Tailscale only).
+
+**`~/homelab/uptime-kuma/docker-compose.yml`**
+```yaml
+services:
+  uptime-kuma:
+    image: louislam/uptime-kuma:2
+    container_name: uptime-kuma
+    network_mode: host
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+```
+
+**What it watches (checked every 60 seconds, 2 retries before alerting)**
+
+| Monitor | Type | Target | Tells me |
+|---|---|---|---|
+| Jellyfin | HTTP | `http://localhost:8096/health` | The media server is up and healthy |
+| Router | Ping | the home router | The home network is up |
+| Internet | Ping | `1.1.1.1` | The internet connection is up |
+
+**Alerts:** failures are pushed to my phone through **ntfy**, using a private, randomly named topic. I confirmed delivery with a test notification.
+
+**Known limitation:** Uptime Kuma runs on the same machine it monitors, so if the whole server goes offline it can't send an alert about itself. It's good at catching a single service failing. An external "dead man's switch" check is on my next-steps list.
+
+---
+
+## 9. Troubleshooting log
 
 Real problems I hit, how I diagnosed them, and how I fixed them.
 
@@ -267,23 +310,27 @@ Real problems I hit, how I diagnosed them, and how I fixed them.
 | 5 | Server's IP address changed after a reboot | No DHCP reservation yet | Installed **Avahi** for `homelab.local`, then added a **DHCP reservation** on the router |
 | 6 | Ran client-side commands on the server by mistake | Prompt showed `user@homelab` not `PS C:\` | Learned to always check the prompt. Removed the stray key the mistake generated |
 | 7 | iPhone couldn't reach Jellyfin, PC could | Intermittent, same pattern as #3 | Resolved itself. Long-term fix is wired Ethernet |
+| 8 | `homelab.local` worked for SSH but the browser showed **dnsNotFound** | SSH uses Windows' resolver (supports mDNS); Firefox was using DNS over HTTPS, which can't resolve `.local` names | Used the reserved IP in the browser (or add a DoH exception) |
 
 ---
 
-## 9. What I learned
+## 10. What I learned
 
 - **Read the error, then narrow it down.** Most problems came down to asking "which side is failing?" (client or server, LAN or internet, app or network) and testing each half.
 - **Docker and firewalls interact in non-obvious ways.** Published ports bypass UFW, which is why I chose host networking for Jellyfin.
 - **Security in layers:** key-only SSH, a default-deny firewall, no open router ports, and least-privilege containers (non-root, read-only media).
 - **Backups only count once you've restored from them.**
+- **Monitoring has blind spots.** A monitor on the same machine can't report that machine's own failure.
 - **Laptops are not servers by default.** Lid behaviour and Wi-Fi power management have to be configured deliberately.
 
 ---
 
-## 10. Next steps
+## 11. Next steps
 
 - [ ] Move the server to wired Ethernet for reliability
-- [ ] Monitoring: Uptime Kuma for service checks, then Prometheus + Grafana for metrics
+- [x] ~~Service monitoring with Uptime Kuma~~ (done)
+- [ ] External "dead man's switch" check so I'm alerted if the whole server goes offline
+- [ ] Metrics dashboards with Prometheus + Grafana
 - [ ] Network-wide ad blocking with Pi-hole
 - [ ] Back up the media library itself (currently only the config is backed up)
 - [ ] Deploy a small app to AWS or Azure free tier
@@ -295,6 +342,8 @@ Real problems I hit, how I diagnosed them, and how I fixed them.
 homelab/
 ├── README.md
 ├── jellyfin/
+│   └── docker-compose.yml
+├── uptime-kuma/
 │   └── docker-compose.yml
 ├── scripts/
 │   └── backup-jellyfin.sh
@@ -322,6 +371,9 @@ id_*
 # Jellyfin data (contains the user database and password hashes)
 jellyfin/config/
 jellyfin/cache/
+
+# Uptime Kuma data (contains its database and notification settings)
+uptime-kuma/data/
 
 # Backups
 *.tar.gz
